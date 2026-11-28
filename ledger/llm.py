@@ -19,7 +19,7 @@ def reset_usage() -> None:
 
 
 def llm(messages, max_tokens: int = 500, temperature: float = 0.2, *,
-        tools=None, response_format=None) -> str:
+        tools=None, response_format=None, timeout: float = 25) -> str:
     """Send a completion and count estimated input tokens for each attempted call."""
     payload = {
         "model": os.environ["MODEL"],
@@ -44,7 +44,7 @@ def llm(messages, max_tokens: int = 500, temperature: float = 0.2, *,
     with _counter_lock:
         input_tokens += token_count
     try:
-        with urllib.request.urlopen(request, timeout=25) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read())["choices"][0]["message"]["content"] or ""
     except urllib.error.HTTPError as error:
         if error.code == 413:

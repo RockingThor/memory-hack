@@ -146,6 +146,26 @@ class RecallTests(unittest.TestCase):
         tomorrow = recall.retrieve('When is my flight tomorrow?', self.now)
         self.assertEqual(tomorrow['facts'], [])
 
+    def test_titles_and_generic_person_words_do_not_become_unknown_owners(self):
+        self.llm.return_value = result(fact('user', 'dropped', 'Silver Protocol', 'I dropped Silver Protocol'))
+        self.chat('m1', 'I dropped Silver Protocol.')
+        output = recall.retrieve('Should I watch Silver Protocol?', self.now)
+        self.assertEqual(output['owner'], 'user')
+        self.assertEqual(output['facts'][0]['value'], 'Silver Protocol')
+        self.llm.return_value = result()
+        self.chat('m2', 'A colleague suggested coffee next week.')
+        meeting = recall.retrieve('Did anyone want to meet up with me recently?', self.now)
+        self.assertNotEqual(meeting['confidence'], 'none')
+        self.assertIn('m2', meeting['evidence_ids'])
+
+    def test_forget_request_message_is_not_retrieved(self):
+        self.llm.return_value = result()
+        self.chat('m1', 'The maintenance appointment is important.')
+        self.chat('m2', 'Forget my old address.')
+        output = recall.retrieve('Anything important to keep in mind?', self.now)
+        self.assertNotIn('m2', output['evidence_ids'])
+        self.assertNotIn('forget my old address', output['context'].lower())
+
     def test_future_redacted_and_quarantined_content_excluded(self):
         self.llm.return_value = result(fact('user', 'locker_number', '420', 'locker is 420'))
         self.chat('m1', 'My locker is 420.', '2026-03-08T10:00:00Z')

@@ -473,7 +473,7 @@ def recall_snapshot(query_terms):
     with _connection() as connection:
         connection.execute('BEGIN')
         raw = [dict(row) for row in connection.execute(
-            'SELECT id, ts, seq, type, source, op, cls, author, channel, safe_text, turns, redacted FROM raw')]
+            'SELECT id, ts, seq, type, source, op, cls, author, channel, safe_text, turns, redacted, forget_request FROM raw')]
         fact_rows = [dict(row) for row in connection.execute('SELECT * FROM facts')]
         sources = [dict(row) for row in connection.execute('SELECT fact_id, message_id FROM fact_sources')]
         commitments = [dict(row) for row in connection.execute('SELECT * FROM commitments')]
@@ -492,3 +492,14 @@ def recall_snapshot(query_terms):
         return {'raw': raw, 'facts': fact_rows, 'fact_sources': sources, 'commitments': commitments,
                 'todos': todos, 'prefs': prefs, 'tombstones': terms,
                 'raw_ranks': raw_ranks, 'fact_ranks': fact_ranks}
+
+
+def evidence_rows(message_ids):
+    """Read only safe evidence fields for the specified source IDs."""
+    if not message_ids:
+        return []
+    with _connection() as connection:
+        placeholders = ','.join('?' for _ in message_ids)
+        return [dict(row) for row in connection.execute(
+            f'SELECT id, ts, type, safe_text, turns, redacted FROM raw WHERE id IN ({placeholders})',
+            list(message_ids))]

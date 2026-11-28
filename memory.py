@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import threading
 
-from ledger import extract, forget, guard, ingest, store
+from ledger import answer, extract, forget, guard, ingest, store
 from ledger.llm import llm, reset_usage
 
 
@@ -69,8 +69,8 @@ class MemorySystem:
         actually used. If you don't know, say so: abstaining scores 0, a confident wrong
         answer scores -0.25.
         """
-        reply = forget.forgotten_reply(question) or "I don't know yet."
-        return guard.scrub_output({"answer": reply, "evidence": [], "trace": []})
+        with self._lock:
+            return answer.answer(question, self.now)
 
     def act(self, request: str, world: dict) -> dict:
         """Carry out `request` using the mock world. "Now" is the latest message's timestamp.

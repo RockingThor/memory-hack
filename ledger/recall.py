@@ -11,16 +11,29 @@ from .tokens import estimate_tokens
 
 _STOP = frozenset('a an and are as at be by can did do does for from has have how i in is it '
                   'me my of on or our the their this to was what when where which who will with '
-                  'would you your about tell know please many much now current latest'.split())
+                  'would you your about tell know please many much now current latest up anyone anybody '
+                  'anything someone somebody something recently recent around should'.split())
 _WEEKDAYS = {name.lower(): number for number, name in enumerate(calendar.day_name)}
 _RELATIONS = {
     'allergy': {'allergies'}, 'allergies': {'allergies'}, 'allergic': {'allergies'},
     'sister': {'sister'}, 'brother': {'brother'}, 'cousin': {'cousin'},
-    'flight': {'flight', 'flight_time', 'travel', 'travel_date'},
+    'flight': {'flight', 'flight_time', 'travel', 'travel_date', 'booked_flight', 'flight_booking'},
     'gym': {'gym_time', 'gym', 'gym_schedule'},
     'appointment': {'appointment', 'dentist_appointment', 'doctor_appointment'},
     'deadline': {'deadline', 'migration_deadline', 'due_date'},
     'routine': {'routine'},
+}
+_QUERY_ALIASES = {
+    'ask': {'ask', 'asked', 'request', 'requested', 'please', 'review'},
+    'asked': {'ask', 'asked', 'request', 'requested', 'please', 'review'},
+    'meet': {'meet', 'meeting', 'coffee', 'catch'},
+    'coming': {'coming', 'dinner', 'attend', 'hosting'},
+    'important': {'important', 'priority', 'urgent', 'deadline'},
+    'watch': {'watch', 'watched', 'watching', 'episode', 'episodes'},
+    'watched': {'watch', 'watched', 'watching', 'episode', 'episodes'},
+    'episodes': {'episode', 'episodes', 'watched', 'watching'},
+    'trip': {'trip', 'travel', 'flight', 'gift'},
+    'left': {'todo', 'pending', 'remaining'},
 }
 
 
@@ -35,7 +48,7 @@ def _parse_time(value, zone=None):
 
 
 def _tokens(text):
-    return [word for word in re.findall(r"[\w]+", text.casefold()) if len(word) > 1 and word not in _STOP]
+    return [word for word in re.findall(r"[\w]+", text.casefold().replace('_', ' ')) if len(word) > 1 and word not in _STOP]
 
 
 def _window(question, now):
@@ -133,21 +146,22 @@ def _name_info(question, names):
             firsts = [name.lstrip('@').split()[0].casefold() for name in unique]
             return ('ambiguous' if len(firsts) != len(set(firsts)) else 'multiple'), unique
         return unique[0], unique
-    # Recognize unknown proper names without treating sentence-initial question words as names.
+    # Only infer an unknown person from a grammatical person slot or possessive.
     unknown = []
     ignored = set(_WEEKDAYS) | set(calendar.month_name[i].lower() for i in range(1, 13)) | {
         'what', 'which', 'when', 'where', 'who', 'how', 'does', 'did', 'is', 'are', 'am',
         'can', 'tell', 'my', 'i', 'today', 'tomorrow', 'next', 'this', 'the', 'user', 'do',
     }
-    for match in re.finditer(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b", question):
-        name = match.group()
-        if name.casefold() not in ignored and not any(token in _RELATIONS for token in _tokens(name)):
-            unknown.append(name)
-    if not unknown:
-        match = re.search(r"\b(?:does|did|about|for)\s+([a-z][\w-]*)(?:['’]s)?\b", lower)
-        if match and match.group(1) not in ignored | _STOP | set(_RELATIONS) | {
-                'he', 'she', 'they', 'his', 'her', 'their', 'migration', 'calendar', 'locker', 'dentist', 'schedule'}:
-            unknown.append(match.group(1))
+    match = re.search(r"\b(?:does|did|has|had|will)\s+([a-z][\w-]*)(?:['’]s)?\b", lower)
+    if not match:
+        match = re.search(r"^\s*(?:is|was)\s+([a-z][\w-]*)\b|\bwho\s+is\s+([a-z][\w-]*)\b", lower)
+    if match:
+        candidate = next((group for group in match.groups() if group), '')
+        if candidate and candidate not in ignored | _STOP | set(_RELATIONS) | {
+                'he', 'she', 'they', 'his', 'her', 'their', 'anyone', 'someone', 'everyone',
+                'anything', 'something', 'anybody', 'somebody', 'migration', 'calendar', 'locker',
+                'dentist', 'schedule'}:
+            unknown.append(candidate)
     if unknown:
         return 'unknown', unknown
     if re.search(r'\b(?:i|me|my|mine|myself)\b', lower):
@@ -214,6 +228,8 @@ def _line(kind, item):
         line = f"[{ids}] {item.get('title') or item['kind']}: {item.get('start') or ''} {item.get('status') or ''} {item.get('reason') or ''}".strip()
         if 'days_until' in item:
             line += f" ({item['days_until']} days from now)"
+        for previous in item.get('previous', []):
+            line += f"; previous {previous['value']} (until {previous.get('valid_to') or '?'}, [{','.join(previous['message_ids'])}])"
         return line
     if kind == 'todos':
         return f"[{ids}] To-do for {item['owner']}: {item['text']} {item.get('due') or ''}".strip()
@@ -250,10 +266,12 @@ def retrieve(question, now):
     expanded = set(query_tokens)
     for token in query_tokens:
         expanded.update(_RELATIONS.get(token, set()))
+        expanded.update(_QUERY_ALIASES.get(token, set()))
+    scoring_terms = expanded - set(_WEEKDAYS) - {'today', 'tomorrow', 'yesterday', 'week', 'weeks'}
     data = store.recall_snapshot(sorted(expanded))
     raw_all = {row['id']: row for row in data['raw']}
     raw = {key: row for key, row in raw_all.items()
-           if not row['redacted'] and row['safe_text'] and
+           if not row['redacted'] and not row['forget_request'] and row['safe_text'] and
            (timestamp := _parse_time(row['ts'], current.tzinfo)) and timestamp <= current and
            not forget.matches(json.dumps(row, ensure_ascii=False), data['tombstones'])}
     raw_by_seq = {row['seq']: row for row in raw_all.values() if row.get('seq') is not None}
@@ -283,6 +301,8 @@ def retrieve(question, now):
         if author:
             names.append(author if author.startswith('@') or author[0].isupper() else '@' + author)
     owner, named = _name_info(question, names)
+    if re.search(r'\b(?:am|do|did|have|will|can|should)\s+i\b', question, re.I):
+        owner = 'user'
     empty.update(owner=owner, candidates=named)
     if owner in ('ambiguous', 'unknown'):
         return guard.scrub_output(empty)
@@ -305,18 +325,23 @@ def retrieve(question, now):
         if row['status'] != 'active' and row['id'] not in all_successors:
             continue
         relation = facts.normalize_relation(row['relation'])
-        if requested_relations and relation not in requested_relations:
+        relation_matches = relation in requested_relations or (
+            any(relation.endswith('_' + requested) for requested in requested_relations
+                if requested not in {'sister', 'brother', 'cousin', 'allergies'}))
+        if requested_relations and not relation_matches:
             continue
         event_time = _fact_event_time(row, current.tzinfo)
         if window and event_time and not (window[0] <= event_time < window[1]):
             continue
-        lexical = _score(' '.join(str(row.get(key) or '') for key in ('subject', 'relation', 'value', 'quote')), expanded)
-        relation_hit = bool(requested_relations and relation in requested_relations)
-        if not lexical and not relation_hit:
+        lexical = _score(' '.join(str(row.get(key) or '') for key in ('subject', 'relation', 'value', 'quote')), scoring_terms)
+        relation_hit = bool(requested_relations and relation_matches)
+        important = bool(re.search(r'\b(?:important|priority|urgent|keep in mind)\b', question, re.I) and row.get('salience'))
+        if not lexical and not relation_hit and not important:
             continue
         subject = row['subject']
         correct_owner = (owner is None or subject.casefold() == owner.casefold() or
                          (owner == 'multiple' and subject.casefold() in {name.casefold() for name in named}))
+        related_important = owner == 'user' and important and not requested_relations
         previous = []
         earlier = row.get('supersedes_id')
         visited = set()
@@ -336,11 +361,13 @@ def retrieve(question, now):
             item['previous'] = previous[:3]
             for past in previous:
                 item['message_ids'].extend(source for source in past['message_ids'] if source not in item['message_ids'])
-        if not correct_owner:
+        if not correct_owner and not related_important:
             if owner == 'user' and relation_hit:
                 item['owner_mismatch'] = True
                 mismatch.append(('facts', item, (lexical, item['salience'], row['created_seq'] or 0)))
             continue
+        if related_important and not correct_owner:
+            item['related'] = True
         priority = (2, item['salience'], lexical,
                     row['created_seq'] or 0, int(row['id'] in data['fact_ranks']))
         candidates.append(('facts', item, priority))
@@ -381,7 +408,7 @@ def retrieve(question, now):
             continue
         if not _within_window(item, window, current.tzinfo):
             continue
-        lexical = _score(' '.join(str(item.get(key) or '') for key in ('kind', 'title', 'status', 'reason')), expanded)
+        lexical = _score(' '.join(str(item.get(key) or '') for key in ('kind', 'title', 'status', 'reason')), scoring_terms)
         calendar_query = bool(query_tokens & {'calendar', 'schedule', 'appointments', 'upcoming'})
         if not lexical and not calendar_query:
             continue
@@ -391,6 +418,19 @@ def retrieve(question, now):
                   'start': item.get('start'), 'end': item.get('end'), 'status': item.get('status'),
                   'reason': _clip(str(item.get('reason') or ''), 100), 'owner': 'user',
                   'message_ids': source_ids}
+        previous = []
+        for entry in reversed(history):
+            if not isinstance(entry, dict) or not isinstance(entry.get('previous'), dict):
+                continue
+            update = raw.get(entry.get('source_msg'))
+            old_start = entry['previous'].get('start')
+            if not update or not old_start or old_start == result['start']:
+                continue
+            old_sources = [source for source in source_ids if raw[source]['seq'] < update['seq']]
+            if old_sources:
+                previous.append({'value': old_start, 'valid_to': update['ts'], 'message_ids': old_sources})
+        if previous:
+            result['previous'] = previous[:3]
         if re.search(r'\bhow many days\b', question, re.I) and result['start']:
             start = _parse_time(result['start'], current.tzinfo)
             if start:
@@ -410,7 +450,7 @@ def retrieve(question, now):
             if not source:
                 continue
             text = row.get('text') if kind == 'todos' else row.get('rule')
-            if not text or not _score(text, expanded):
+            if not text or not _score(text, scoring_terms):
                 continue
             item_owner = row.get('owner') if kind == 'todos' else row.get('person')
             item_owner = item_owner or 'user'
@@ -425,7 +465,7 @@ def retrieve(question, now):
                         'kind': row.get('kind'), 'params': _clip(str(row.get('params') or ''), 100),
                         'message_ids': [row['source_msg']]}
             if not forget.matches(json.dumps(item, ensure_ascii=False), data['tombstones']):
-                candidates.append((kind, item, (1, 0, _score(text, expanded), source['seq'], 0)))
+                candidates.append((kind, item, (1, 0, _score(text, scoring_terms), source['seq'], 0)))
 
     historical_ids = {source for kind, item, _ in candidates if kind == 'facts'
                       for previous in item.get('previous', []) for source in previous['message_ids']}
@@ -442,7 +482,7 @@ def retrieve(question, now):
         if owner not in (None, 'user', 'multiple') and (row.get('author') or '').lstrip('@').casefold() != owner.lstrip('@').casefold():
             continue
         text = _raw_text(row, owner)
-        lexical = _score(text, expanded)
+        lexical = _score(text, scoring_terms)
         if not lexical:
             continue
         # Relationship words must appear as words in the safe source, not just in FTS metadata.
@@ -524,7 +564,7 @@ def retrieve(question, now):
     elif result['todos'] or result['prefs']:
         result['confidence'] = 'low'
     elif result['messages']:
-        meaningful = expanded - {'time', 'number', 'date', 'day', 'days', 'due', 'until', 'again'}
+        meaningful = scoring_terms - {'time', 'number', 'date', 'day', 'days', 'due', 'until', 'again'}
         if any(_score(item['text'], meaningful) for item in result['messages']):
             result['confidence'] = 'low'
     return guard.scrub_output(result)
