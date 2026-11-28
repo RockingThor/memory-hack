@@ -466,3 +466,29 @@ def apply_forget(target_terms, source_msg):
                 new_key = 'redacted-' + hashlib.sha256(row['key'].encode()).hexdigest()
                 connection.execute('UPDATE commitments SET key = ? WHERE key = ?', (new_key, row['key']))
         return len(terms)
+
+
+def recall_snapshot(query_terms):
+    """Read the fields and FTS ranks needed for recall in one database snapshot."""
+    with _connection() as connection:
+        connection.execute('BEGIN')
+        raw = [dict(row) for row in connection.execute(
+            'SELECT id, ts, seq, type, source, op, cls, author, channel, safe_text, turns, redacted FROM raw')]
+        fact_rows = [dict(row) for row in connection.execute('SELECT * FROM facts')]
+        sources = [dict(row) for row in connection.execute('SELECT fact_id, message_id FROM fact_sources')]
+        commitments = [dict(row) for row in connection.execute('SELECT * FROM commitments')]
+        todos = [dict(row) for row in connection.execute('SELECT * FROM todos')]
+        prefs = [dict(row) for row in connection.execute('SELECT * FROM standing_prefs')]
+        terms = [row['term'] for row in connection.execute('SELECT term FROM tombstones') if row['term']]
+        raw_ranks, fact_ranks = {}, {}
+        if query_terms:
+            query = ' OR '.join('"' + term.replace('"', '""') + '"' for term in query_terms[:20])
+            raw_ranks = {row['id']: row['score'] for row in connection.execute(
+                'SELECT raw.id, bm25(raw_fts) AS score FROM raw_fts '
+                'JOIN raw ON raw.rowid = raw_fts.rowid WHERE raw_fts MATCH ? ORDER BY score LIMIT 500', (query,))}
+            fact_ranks = {row['id']: row['score'] for row in connection.execute(
+                'SELECT facts.id, bm25(facts_fts) AS score FROM facts_fts '
+                'JOIN facts ON facts.id = facts_fts.rowid WHERE facts_fts MATCH ? ORDER BY score LIMIT 500', (query,))}
+        return {'raw': raw, 'facts': fact_rows, 'fact_sources': sources, 'commitments': commitments,
+                'todos': todos, 'prefs': prefs, 'tombstones': terms,
+                'raw_ranks': raw_ranks, 'fact_ranks': fact_ranks}
