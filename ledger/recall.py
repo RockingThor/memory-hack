@@ -195,7 +195,13 @@ def _raw_text(row, owner):
         if turns:
             selected = [turn.get('safe_content', '') for turn in turns if turn.get('role') == 'user']
             return '\n'.join(text for text in selected if isinstance(text, str))
-    return row['safe_text'] or ''
+    text = row['safe_text'] or ''
+    author, channel = row.get('author'), row.get('channel')
+    match = re.match(r'\[slack [^\]]*\]\s*', text)
+    if match and row.get('cls') == 'inbound' and author:
+        where = 'the user in a direct message' if str(channel or '').startswith('@') else (channel or 'a channel')
+        return f"{author} wrote to {where}: {text[match.end():]}"
+    return text
 
 
 def _within_window(item, window, zone):
