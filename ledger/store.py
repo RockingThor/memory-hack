@@ -5,13 +5,16 @@ import os
 import sqlite3
 import threading
 
+from . import commitments
+
 _lock = threading.RLock()
 _path = os.environ.get("LEDGER_DB", "/tmp/ledger.db")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw (
     id TEXT PRIMARY KEY, ts TEXT, type TEXT, source TEXT, op TEXT, cls TEXT,
-    author TEXT, channel TEXT, text TEXT, redacted INTEGER DEFAULT 0, seq INTEGER
+    author TEXT, channel TEXT, text TEXT, redacted INTEGER DEFAULT 0, seq INTEGER,
+    safe_text TEXT, turns TEXT, payload TEXT, forget_request INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS facts (
     id INTEGER PRIMARY KEY, subject TEXT, relation TEXT, value TEXT, kind TEXT,
@@ -21,7 +24,7 @@ CREATE TABLE IF NOT EXISTS facts (
 CREATE TABLE IF NOT EXISTS fact_sources (fact_id INTEGER, message_id TEXT);
 CREATE TABLE IF NOT EXISTS commitments (
     key TEXT PRIMARY KEY, kind TEXT, title TEXT, start TEXT, end TEXT, status TEXT,
-    reason TEXT, attendees TEXT, source_msg TEXT, updated_seq INTEGER
+    reason TEXT, attendees TEXT, source_msg TEXT, updated_seq INTEGER, history TEXT, details TEXT
 );
 CREATE TABLE IF NOT EXISTS todos (
     id INTEGER PRIMARY KEY, text TEXT, owner TEXT, due TEXT, status TEXT, source_msg TEXT
@@ -91,6 +94,15 @@ def init(path=None):
         with _connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(raw)')}
+            for name, definition in (('safe_text', 'TEXT'), ('turns', 'TEXT'),
+                                     ('payload', 'TEXT'), ('forget_request', 'INTEGER DEFAULT 0')):
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE raw ADD COLUMN {name} {definition}')
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(commitments)')}
+            for name in ('history', 'details'):
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE commitments ADD COLUMN {name} TEXT')
 
 
 def reset():
@@ -122,3 +134,40 @@ def search_raw(query, limit):
             (query, limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def latest_state():
+    """Return the timestamp and sequence of the latest stored message."""
+    with _connection() as connection:
+        row = connection.execute('SELECT ts, seq FROM raw ORDER BY seq DESC LIMIT 1').fetchone()
+        return (row['ts'], row['seq']) if row else (None, 0)
+
+
+def ingest_message(record, hits, op, data):
+    """Commit the raw message, quarantine entries and world update together."""
+    with _connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        seq = connection.execute('SELECT COALESCE(MAX(seq), 0) + 1 FROM raw').fetchone()[0]
+        connection.execute(
+            'INSERT INTO raw (id, ts, type, source, op, cls, author, channel, text, '
+            'safe_text, turns, payload, forget_request, seq) '
+            'VALUES (:id, :ts, :type, :source, :op, :cls, :author, :channel, :text, '
+            ':safe_text, :turns, :payload, :forget_request, :seq)', {**record, 'seq': seq})
+        connection.executemany(
+            'INSERT INTO quarantine (message_id, span, reason) VALUES (?, ?, ?)',
+            [(record['id'], span, reason) for span, reason in hits])
+        operation = commitments.identify(op, data)
+        if operation:
+            previous = connection.execute('SELECT * FROM commitments WHERE key = ?', (operation[0],)).fetchone()
+            item = commitments.update(previous, operation, data, record['id'], seq)
+            fields = ('key', 'kind', 'title', 'start', 'end', 'status', 'reason',
+                      'attendees', 'source_msg', 'updated_seq', 'history', 'details')
+            values = [item.get(field) for field in fields]
+            connection.execute(
+                'INSERT INTO commitments (key, kind, title, start, end, status, reason, attendees, source_msg, updated_seq, history, details) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, title=excluded.title, '
+                'start=excluded.start, end=excluded.end, status=excluded.status, reason=excluded.reason, '
+                'attendees=excluded.attendees, source_msg=excluded.source_msg, '
+                'updated_seq=excluded.updated_seq, history=excluded.history, details=excluded.details', values)
+        return seq

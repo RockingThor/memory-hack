@@ -10,18 +10,24 @@ allows one model, 8,000 input tokens per call, and a budget per message, questio
 """
 from __future__ import annotations
 
-from ledger import store
+import threading
+
+from ledger import ingest, store
 from ledger.llm import llm, reset_usage
 
 
 class MemorySystem:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         store.init()
+        self.now, self.seq = store.latest_state()
 
     def reset(self) -> None:
         """Wipe everything. Called once before a run starts."""
-        store.reset()
-        reset_usage()
+        with self._lock:
+            store.reset()
+            reset_usage()
+            self.now, self.seq = None, 0
 
     def add_message(self, message: dict) -> None:
         """ONE message arrives. Messages come one at a time, in time order.
@@ -38,7 +44,9 @@ class MemorySystem:
         The next call may be a question about this very message, so finish before returning.
         Budget: up to 2 model calls and 10,000 input tokens per message (using none is fine).
         """
-        ...
+        with self._lock:
+            self.seq = ingest.ingest(message)
+            self.now = message.get('ts')
 
     def answer(self, question: str) -> dict:
         """Answer from what you remember. "Now" is the timestamp of the latest message.
