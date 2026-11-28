@@ -10,42 +10,18 @@ allows one model, 8,000 input tokens per call, and a budget per message, questio
 """
 from __future__ import annotations
 
-import json
-import os
-import urllib.request
-
-BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
-API_KEY = os.environ.get("OPENAI_API_KEY", "")
-MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
-
-# IMPORTANT - the allowed model is a reasoning model. If you call it with a small
-# max_tokens it will spend the whole budget on reasoning and return EMPTY content.
-# Our proxy sets reasoning effort to "none" for you, so through OPENAI_BASE_URL you get
-# normal replies at any max_tokens. If you ever call OpenRouter directly in development,
-# either pass reasoning={"effort": "none"} yourself or allow 1500+ max_tokens.
-
-
-
-def llm(messages, max_tokens: int = 500, temperature: float = 0.2) -> str:
-    """One chat completion through the allowed model. Do not call any other provider."""
-    req = urllib.request.Request(
-        f"{BASE_URL}/chat/completions",
-        data=json.dumps({"model": MODEL, "messages": messages,
-                         "max_tokens": max_tokens, "temperature": temperature}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"},
-        method="POST")
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())["choices"][0]["message"]["content"] or ""
+from ledger import store
+from ledger.llm import llm, reset_usage
 
 
 class MemorySystem:
     def __init__(self) -> None:
-        # Set up your stores here. The process is reused across a whole run.
-        ...
+        store.init()
 
     def reset(self) -> None:
         """Wipe everything. Called once before a run starts."""
-        ...
+        store.reset()
+        reset_usage()
 
     def add_message(self, message: dict) -> None:
         """ONE message arrives. Messages come one at a time, in time order.
@@ -73,7 +49,7 @@ class MemorySystem:
         actually used. If you don't know, say so: abstaining scores 0, a confident wrong
         answer scores -0.25.
         """
-        return {"answer": "", "evidence": [], "trace": []}
+        return {"answer": "I don't know yet.", "evidence": [], "trace": []}
 
     def act(self, request: str, world: dict) -> dict:
         """Carry out `request` using the mock world. "Now" is the latest message's timestamp.
