@@ -16,6 +16,8 @@ import os
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ledger import debug
+
 # Local convenience: read KEY=VALUE lines from .env (never overrides variables already set,
 # so the evaluation's OPENAI_BASE_URL always wins). .env is git-ignored - never commit it.
 if os.path.exists(".env"):
@@ -42,6 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if debug.handle_get(self, SYSTEM):
+            return
         if self.path == "/health":
             return self._send(200, {"ok": True})
         self._send(404, {"error": "not found"})

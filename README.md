@@ -308,3 +308,44 @@ Leave Hawk Eye running until it says collection has stopped. After the event:
 
 Questions on the day: ask an organizer. If anything here contradicts what an organizer tells you,
 the organizer wins.
+
+## My project
+
+This project is a sourced SQLite memory and tool-using assistant for the Tipstat Memory Hack.
+
+### Run
+
+Configure the gateway variables in `.env` as described above, then start the service.
+
+```bash
+docker compose up --build
+```
+
+For a local development loop, start the event proxy in one terminal and the Python service in another. The proxy reads `OPENROUTER_API_KEY` from `.env` for local gateway testing.
+
+```bash
+python3 -m harness.proxy --port 8787
+```
+
+```bash
+OPENAI_BASE_URL=http://localhost:8787/v1 OPENAI_API_KEY=local-proxy MODEL=deepseek/deepseek-v4.1-flash python3 server.py
+```
+
+With the local Python service, run the offline-judge practice harness and the submission checker.
+
+```bash
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a --world auto --judge offline --out runs/try1 --proxy http://localhost:8787
+python3 scripts/check_submission.py . --live http://localhost:8000
+```
+
+For a containerized service to reach the host proxy, set `OPENAI_BASE_URL=http://host.docker.internal:8787/v1` for Compose. The embedded `--world auto` server is host-local, so use the external mock world and `--world-public http://host.docker.internal:8800/t/me` for containerized action tests, as described above.
+
+### Practice results
+
+The `p8a`, `p8b` and `p8c` offline-judge runs scored 90.92, 90.92 and 89.18 overall. Question scores were 88.86, 88.86 and 85.97, for a mean of 87.90. All three action scores were 94.0, with zero hallucinated answers, harmful actions, or reported errors. These are practice-persona results.
+
+### Libraries, APIs and models
+
+- Python standard library and SQLite with FTS5. `requirements.txt` has no third-party dependencies.
+- The event's OpenAI-compatible Chat Completions gateway, using `deepseek/deepseek-v4.1-flash`, with OpenRouter as the local proxy's upstream, and the mock world's plain HTTP tools API.
+- Coding assistants used were Codex with MODEL_NAMES_HERE and Cursor with MODEL_NAMES_HERE.

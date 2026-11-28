@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memory debug</title>
+  <style>
+    body { max-width: 58rem; margin: 3rem auto; padding: 0 1rem; font: 16px/1.5 system-ui, sans-serif; color: #111; background: white; }
+    h1, h2 { line-height: 1.2; }
+    section { border-top: 1px solid #111; margin-top: 2rem; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 5rem; font: inherit; }
+    button { margin-top: .5rem; padding: .4rem .8rem; color: white; background: black; border: 1px solid black; font: inherit; }
+  </style>
+</head>
+<body>
+  <h1>Memory debug</h1>
+  <section><h2>Counts</h2><pre id="counts">Loading…</pre></section>
+  <section><h2>Latest facts</h2><pre id="facts">Loading…</pre></section>
+  <section>
+    <h2>Ask a question</h2>
+    <form id="ask"><label for="question">Question</label><textarea id="question" required></textarea><button>Ask</button></form>
+    <h3>Last answer</h3><pre id="answer"></pre><h3>Evidence IDs</h3><pre id="evidence"></pre>
+  </section>
+  <script>
+    const show = (id, value) => { document.getElementById(id).textContent = value; };
+    fetch('/debug/state').then(response => { if (!response.ok) throw Error('State unavailable'); return response.json(); })
+      .then(data => { show('counts', JSON.stringify(data.counts, null, 2)); show('facts', JSON.stringify(data.facts, null, 2)); })
+      .catch(error => { show('counts', error.message); show('facts', 'Unavailable'); });
+    document.getElementById('ask').addEventListener('submit', async event => {
+      event.preventDefault();
+      try {
+        const response = await fetch('/answer', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({question: document.getElementById('question').value})});
+        if (!response.ok) throw Error('Answer unavailable');
+        const data = await response.json();
+        show('answer', data.answer || '');
+        show('evidence', (data.evidence || []).map(item => item.message_id).filter(Boolean).join('\n'));
+      } catch (error) { show('answer', error.message); show('evidence', ''); }
+    });
+  </script>
+</body>
+</html>

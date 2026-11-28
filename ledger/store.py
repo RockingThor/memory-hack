@@ -503,3 +503,16 @@ def evidence_rows(message_ids):
         return [dict(row) for row in connection.execute(
             f'SELECT id, ts, type, safe_text, turns, redacted FROM raw WHERE id IN ({placeholders})',
             list(message_ids))]
+
+
+def debug_snapshot():
+    """Return aggregate counts and the latest non-deleted facts."""
+    with _connection() as connection:
+        connection.execute('BEGIN')
+        counts = {}
+        for table in ('raw', 'facts', 'commitments', 'todos', 'standing_prefs', 'quarantine', 'tombstones'):
+            counts[table] = connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+        recent = [dict(row) for row in connection.execute(
+            "SELECT id, subject, relation, value, kind, origin, salience, valid_from, valid_to, status, created_seq "
+            "FROM facts WHERE status != 'deleted' ORDER BY created_seq DESC, id DESC LIMIT 20")]
+        return {'counts': counts, 'facts': recent}
