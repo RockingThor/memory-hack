@@ -18,9 +18,9 @@ def reset_usage() -> None:
         input_tokens = 0
 
 
-def llm(messages, max_tokens: int = 500, temperature: float = 0.2, *,
-        tools=None, response_format=None, timeout: float = 25) -> str:
-    """Send a completion and count estimated input tokens for each attempted call."""
+def chat_completion(messages, max_tokens: int = 500, temperature: float = 0.2, *,
+                    tools=None, response_format=None, timeout: float = 25) -> dict:
+    """Return the assistant message, including any tool calls."""
     payload = {
         "model": os.environ["MODEL"],
         "messages": messages,
@@ -45,10 +45,18 @@ def llm(messages, max_tokens: int = 500, temperature: float = 0.2, *,
         input_tokens += token_count
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read())["choices"][0]["message"]["content"] or ""
+            return json.loads(response.read())["choices"][0]["message"]
     except urllib.error.HTTPError as error:
         if error.code == 413:
             raise RuntimeError("LLM request exceeded the input token limit (HTTP 413)") from error
         if error.code == 429:
             raise RuntimeError("LLM request exceeded the gateway budget or rate limit (HTTP 429)") from error
         raise
+
+
+def llm(messages, max_tokens: int = 500, temperature: float = 0.2, *,
+        tools=None, response_format=None, timeout: float = 25) -> str:
+    """Send a completion and return its text for existing callers."""
+    message = chat_completion(messages, max_tokens, temperature, tools=tools,
+                              response_format=response_format, timeout=timeout)
+    return message.get('content') or ''

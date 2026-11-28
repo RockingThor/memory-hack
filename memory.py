@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import threading
 
-from ledger import answer, extract, forget, guard, ingest, store
+from ledger import agent, answer, extract, forget, guard, ingest, store
 from ledger.llm import llm, reset_usage
 
 
@@ -83,4 +83,5 @@ class MemorySystem:
 
         Return {"reply": str, "trace": [...]}.
         """
-        return guard.scrub_output({"reply": "", "trace": []})
+        with self._lock:
+            return agent.act(request, world, self.now)
