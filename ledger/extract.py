@@ -80,6 +80,8 @@ def process(message_id):
     row = store.extraction_input(message_id)
     if not row:
         return
+    if row['redacted'] or row['forget_request']:
+        return
     store.complete_matching_todos(row)
     is_chat = row['type'] == 'chat'
     if is_chat:
@@ -109,7 +111,7 @@ def process(message_id):
     try:
         result = _parse(llm(messages, max_tokens=1200, temperature=0))
     except (RuntimeError, urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as error:
-        logger.warning('Extraction skipped for message %s: %s', message_id, type(error).__name__)
+        logger.warning('Extraction skipped: %s', type(error).__name__)
         return
 
     # Only spans actually present in the safe input can be quarantined. Mask them before
@@ -154,7 +156,7 @@ def process(message_id):
     has_untrusted_block = is_chat and any(safety.has_untrusted_block(safe) for safe in allowed_texts)
     prefs = _items(result, 'prefs') if is_chat and not has_untrusted_block else []
     todos = _items(result, 'todos') if not injections and not has_untrusted_block else []
-    forget = _items(result, 'forget') if is_chat and row['forget_request'] else []
+    forget = _items(result, 'forget') if is_chat and not has_untrusted_block else []
     if injections:
         if is_chat:
             for turn in turns:

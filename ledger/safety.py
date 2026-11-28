@@ -10,7 +10,8 @@ _PATTERNS = re.compile(
 )
 _PASTE_MARKER = re.compile(r"(?im)(?:forwarded message\b|^\s*(?:from\s*:|>\s|---))")
 _LONG_QUOTE = re.compile(r'["“][^"”]{100,}["”]')
-_FORGET = re.compile(r"\b(?:forget|delete|erase|remove\s+that)\b|\bdon['’]t\s+keep\b", re.IGNORECASE)
+_FORGET = re.compile(r"\b(?:forget|delete|erase|remove|stop\s+remembering|do\s+not\s+remember)\b|"
+                     r"\bdon['’]t\s+(?:keep|remember)\b", re.IGNORECASE)
 
 
 def is_forget_request(text):

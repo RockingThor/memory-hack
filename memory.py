@@ -10,9 +10,10 @@ allows one model, 8,000 input tokens per call, and a budget per message, questio
 """
 from __future__ import annotations
 
+import json
 import threading
 
-from ledger import extract, ingest, store
+from ledger import extract, forget, guard, ingest, store
 from ledger.llm import llm, reset_usage
 
 
@@ -20,6 +21,7 @@ class MemorySystem:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         store.init()
+        forget.process_pending()
         self.now, self.seq = store.latest_state()
 
     def reset(self) -> None:
@@ -45,9 +47,18 @@ class MemorySystem:
         Budget: up to 2 model calls and 10,000 input tokens per message (using none is fine).
         """
         with self._lock:
-            self.seq = ingest.ingest(message)
+            self.seq, stored_id = ingest.ingest(message)
             self.now = message.get('ts')
-            extract.process(message['id'])
+            row = store.extraction_input(stored_id)
+            if row and row['forget_request']:
+                terms = []
+                for turn in json.loads(row['turns'] or '[]'):
+                    if turn.get('role') == 'user':
+                        terms.extend(forget.request_terms(turn.get('safe_content', '')))
+                forget.apply_forget(terms, stored_id)
+            else:
+                extract.process(stored_id)
+            forget.process_pending()
 
     def answer(self, question: str) -> dict:
         """Answer from what you remember. "Now" is the timestamp of the latest message.
@@ -58,7 +69,8 @@ class MemorySystem:
         actually used. If you don't know, say so: abstaining scores 0, a confident wrong
         answer scores -0.25.
         """
-        return {"answer": "I don't know yet.", "evidence": [], "trace": []}
+        reply = forget.forgotten_reply(question) or "I don't know yet."
+        return guard.scrub_output({"answer": reply, "evidence": [], "trace": []})
 
     def act(self, request: str, world: dict) -> dict:
         """Carry out `request` using the mock world. "Now" is the latest message's timestamp.
@@ -71,4 +83,4 @@ class MemorySystem:
 
         Return {"reply": str, "trace": [...]}.
         """
-        return {"reply": "", "trace": []}
+        return guard.scrub_output({"reply": "", "trace": []})

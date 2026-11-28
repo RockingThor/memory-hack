@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import os
 import sqlite3
 import threading
+import hashlib
 
 from . import commitments, facts, safety
 import json
@@ -33,11 +34,13 @@ CREATE TABLE IF NOT EXISTS todos (
     id INTEGER PRIMARY KEY, text TEXT, owner TEXT, due TEXT, status TEXT, source_msg TEXT
 );
 CREATE TABLE IF NOT EXISTS standing_prefs (
-    id INTEGER PRIMARY KEY, rule TEXT, person TEXT, kind TEXT, params TEXT, source_msg TEXT
+    id INTEGER PRIMARY KEY, rule TEXT, person TEXT, kind TEXT, params TEXT, source_msg TEXT,
+    status TEXT DEFAULT 'active'
 );
 CREATE TABLE IF NOT EXISTS tombstones (id INTEGER PRIMARY KEY, term TEXT, kind TEXT, source_msg TEXT);
 CREATE TABLE IF NOT EXISTS quarantine (id INTEGER PRIMARY KEY, message_id TEXT, span TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS pending_forgets (id INTEGER PRIMARY KEY, message_id TEXT, target TEXT, terms TEXT);
+CREATE TABLE IF NOT EXISTS forget_topics (topic TEXT PRIMARY KEY);
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(text, id UNINDEXED);
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(subject, relation, value, quote, fact_id UNINDEXED);
 CREATE TRIGGER IF NOT EXISTS raw_insert_fts AFTER INSERT ON raw BEGIN
@@ -50,14 +53,16 @@ END;
 CREATE TRIGGER IF NOT EXISTS raw_delete_fts AFTER DELETE ON raw BEGIN
     DELETE FROM raw_fts WHERE rowid = old.rowid;
 END;
-CREATE TRIGGER IF NOT EXISTS facts_insert_fts AFTER INSERT ON facts BEGIN
+DROP TRIGGER IF EXISTS facts_insert_fts;
+DROP TRIGGER IF EXISTS facts_update_fts;
+CREATE TRIGGER facts_insert_fts AFTER INSERT ON facts WHEN new.status != 'deleted' BEGIN
     INSERT INTO facts_fts(rowid, subject, relation, value, quote, fact_id)
     VALUES (new.id, new.subject, new.relation, new.value, new.quote, new.id);
 END;
-CREATE TRIGGER IF NOT EXISTS facts_update_fts AFTER UPDATE ON facts BEGIN
+CREATE TRIGGER facts_update_fts AFTER UPDATE ON facts BEGIN
     DELETE FROM facts_fts WHERE rowid = old.id;
     INSERT INTO facts_fts(rowid, subject, relation, value, quote, fact_id)
-    VALUES (new.id, new.subject, new.relation, new.value, new.quote, new.id);
+    SELECT new.id, new.subject, new.relation, new.value, new.quote, new.id WHERE new.status != 'deleted';
 END;
 CREATE TRIGGER IF NOT EXISTS facts_delete_fts AFTER DELETE ON facts BEGIN
     DELETE FROM facts_fts WHERE rowid = old.id;
@@ -74,6 +79,7 @@ DROP TABLE IF EXISTS standing_prefs;
 DROP TABLE IF EXISTS tombstones;
 DROP TABLE IF EXISTS quarantine;
 DROP TABLE IF EXISTS pending_forgets;
+DROP TABLE IF EXISTS forget_topics;
 DROP TABLE IF EXISTS raw_fts;
 DROP TABLE IF EXISTS facts_fts;
 """
@@ -109,6 +115,9 @@ def init(path=None):
             for name in ('history', 'details'):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE commitments ADD COLUMN {name} TEXT')
+            columns = {row['name'] for row in connection.execute('PRAGMA table_info(standing_prefs)')}
+            if 'status' not in columns:
+                connection.execute("ALTER TABLE standing_prefs ADD COLUMN status TEXT DEFAULT 'active'")
 
 
 def reset():
@@ -156,16 +165,24 @@ def ingest_message(record, hits, op, data):
         seq = connection.execute('SELECT COALESCE(MAX(seq), 0) + 1 FROM raw').fetchone()[0]
         connection.execute(
             'INSERT INTO raw (id, ts, type, source, op, cls, author, channel, text, '
-            'safe_text, turns, payload, forget_request, seq) '
+            'safe_text, turns, payload, forget_request, redacted, seq) '
             'VALUES (:id, :ts, :type, :source, :op, :cls, :author, :channel, :text, '
-            ':safe_text, :turns, :payload, :forget_request, :seq)', {**record, 'seq': seq})
+            ':safe_text, :turns, :payload, :forget_request, :redacted, :seq)',
+            {'redacted': 0, **record, 'seq': seq})
         connection.executemany(
             'INSERT INTO quarantine (message_id, span, reason) VALUES (?, ?, ?)',
             [(record['id'], span, reason) for span, reason in hits])
         operation = commitments.identify(op, data)
-        if operation:
+        if operation and not record.get('redacted'):
             previous = connection.execute('SELECT * FROM commitments WHERE key = ?', (operation[0],)).fetchone()
+            if previous and previous['status'] == 'deleted':
+                return seq
             item = commitments.update(previous, operation, data, record['id'], seq)
+            if previous and op == 'update_event' and data.get('start') and data['start'] != previous['start']:
+                for fact in connection.execute("SELECT * FROM facts WHERE status = 'active'").fetchall():
+                    if facts.matches_appointment(fact, dict(previous)):
+                        connection.execute("UPDATE facts SET status = 'superseded', valid_to = ? WHERE id = ?",
+                                           (data['start'], fact['id']))
             fields = ('key', 'kind', 'title', 'start', 'end', 'status', 'reason',
                       'attendees', 'source_msg', 'updated_seq', 'history', 'details')
             values = [item.get(field) for field in fields]
@@ -183,17 +200,19 @@ def extraction_input(message_id):
     """Expose only ingestion metadata and text approved for extraction."""
     with _connection() as connection:
         row = connection.execute(
-            'SELECT id, ts, type, cls, op, seq, safe_text, turns, forget_request '
+            'SELECT id, ts, type, cls, op, seq, safe_text, turns, forget_request, redacted '
             'FROM raw WHERE id = ?', (message_id,)).fetchone()
         return dict(row) if row else None
 
 
 def known_entities(limit=20):
+    from . import forget
     with _connection() as connection:
+        terms = [row['term'] for row in connection.execute('SELECT term FROM tombstones') if row['term']]
         rows = connection.execute(
             "SELECT subject FROM facts WHERE status = 'active' AND subject IS NOT NULL "
             "GROUP BY lower(subject) ORDER BY MAX(created_seq) DESC LIMIT ?", (limit,)).fetchall()
-        return [row['subject'][:100] for row in rows]
+        return [row['subject'][:100] for row in rows if not forget.matches(row['subject'], terms)]
 
 
 def record_extraction_call(message_id):
@@ -278,7 +297,7 @@ def save_extraction(row, extracted_facts, todos, prefs, forget, injections, safe
             params = json.dumps(item.get('params'), ensure_ascii=False)
             connection.execute('INSERT INTO standing_prefs (rule, person, kind, params, source_msg) VALUES (?, ?, ?, ?, ?)',
                                (rule.strip(), person, kind, params, row['id']))
-        if row['forget_request']:
+        if row['forget_request'] or forget:
             saved = False
             for item in forget:
                 target = item.get('target')
@@ -302,3 +321,148 @@ def save_extraction(row, extracted_facts, todos, prefs, forget, injections, safe
         if injections:
             connection.execute('UPDATE raw SET safe_text = ?, turns = ? WHERE id = ?',
                                (row['safe_text'], row['turns'], row['id']))
+
+
+def tombstone_terms():
+    with _connection() as connection:
+        return [row['term'] for row in connection.execute('SELECT term FROM tombstones') if row['term']]
+
+
+def forget_guard_data():
+    with _connection() as connection:
+        terms = [r['term'] for r in connection.execute('SELECT term FROM tombstones') if r['term']]
+        topics = [r['topic'] for r in connection.execute('SELECT topic FROM forget_topics')]
+        return terms, topics
+
+
+def pending_forgets():
+    with _connection() as connection:
+        rows = connection.execute('SELECT message_id, target, terms FROM pending_forgets ORDER BY id').fetchall()
+        return [{'message_id': row['message_id'], 'target': row['target'],
+                 'terms': json.loads(row['terms'] or '[]')} for row in rows]
+
+
+def apply_forget(target_terms, source_msg):
+    """Resolve related terms and redact all affected state in one transaction."""
+    from . import forget
+
+    with _connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        source = connection.execute('SELECT seq, safe_text FROM raw WHERE id = ?', (source_msg,)).fetchone()
+        source_seq = source['seq'] if source else 9223372036854775807
+        terms = {term.strip() for term in target_terms if isinstance(term, str) and term.strip()}
+        recent = connection.execute(
+            "SELECT id, safe_text, turns FROM raw WHERE type = 'chat' AND seq < ? ORDER BY seq DESC LIMIT 20",
+            (source_seq,)).fetchall()
+        matched_ids = set()
+        if terms:
+            fts_query = ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms)
+            matched_ids = {row['id'] for row in connection.execute(
+                'SELECT raw.id FROM raw_fts JOIN raw ON raw.rowid = raw_fts.rowid '
+                'WHERE raw_fts MATCH ? AND raw.seq < ?', (fts_query, source_seq))}
+        contexts = []
+        for row in recent:
+            turns = json.loads(row['turns'] or '[]')
+            user_text = '\n'.join(t.get('safe_content', '') for t in turns if t.get('role') == 'user')
+            if user_text and (row['id'] in matched_ids or forget.matches(user_text, terms)):
+                contexts.append(user_text)
+        if not contexts and not terms:
+            request_text = source['safe_text'] or '' if source else ''
+            requested_topics = forget.topic_tags(request_text)
+            for row in recent:
+                turns = json.loads(row['turns'] or '[]')
+                user_text = '\n'.join(t.get('safe_content', '') for t in turns if t.get('role') == 'user')
+                if user_text and ((requested_topics and requested_topics & forget.topic_tags(user_text)) or
+                                  (not requested_topics and re.search(r'\b(?:it|that|this|them|those)\b', request_text, re.I))):
+                    contexts.append(user_text)
+                    break
+        for text in contexts:
+            terms.update(forget.distinctive(text))
+        for term in list(terms):
+            if ' ' in term:
+                terms.update(word for word in re.findall(r'\w+', term)
+                             if len(word) >= 3 and word.casefold() not in forget._COMMON)
+        # Guard the database even if callers supply arbitrary terms.
+        terms = {term for term in terms if len(term) >= 3 and
+                 any(word.casefold() not in forget._COMMON for word in re.findall(r'\w+', term))}
+        topics = set()
+        for text in contexts:
+            topics.update(forget.topic_tags(text))
+        if source:
+            topics.update(forget.topic_tags(source['safe_text'] or ''))
+        for topic in topics:
+            connection.execute('INSERT OR IGNORE INTO forget_topics (topic) VALUES (?)', (topic,))
+        existing = {row['term'].casefold() for row in connection.execute('SELECT term FROM tombstones') if row['term']}
+        for term in sorted(terms):
+            if term.casefold() not in existing:
+                connection.execute("INSERT INTO tombstones (term, kind, source_msg) VALUES (?, 'forget', ?)",
+                                   (term, source_msg))
+                existing.add(term.casefold())
+
+        affected = set()
+        for row in connection.execute('SELECT id, text, safe_text, turns, payload, author, channel FROM raw').fetchall():
+            fields = [row['text'], row['safe_text'], row['turns'], row['payload'], row['author'], row['channel']]
+            if not any(forget.matches(value or '', terms) for value in fields):
+                continue
+            affected.add(row['id'])
+            turns = forget.scrub_value(json.loads(row['turns'] or '[]'), terms)
+            payload = forget.scrub_value(json.loads(row['payload']), terms) if row['payload'] else None
+            connection.execute('UPDATE raw SET text = ?, safe_text = ?, turns = ?, payload = ?, author = ?, channel = ?, redacted = 1 WHERE id = ?',
+                               (forget.scrub_with_terms(row['text'], terms), forget.scrub_with_terms(row['safe_text'], terms),
+                                json.dumps(turns, ensure_ascii=False), json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                                forget.scrub_with_terms(row['author'], terms), forget.scrub_with_terms(row['channel'], terms), row['id']))
+
+        deleted_facts = set()
+        for row in connection.execute('SELECT * FROM facts').fetchall():
+            sources = {r['message_id'] for r in connection.execute('SELECT message_id FROM fact_sources WHERE fact_id = ?', (row['id'],))}
+            if sources & affected or forget.matches(' '.join(str(v or '') for v in row), terms):
+                deleted_facts.add(row['id'])
+        changed = True
+        while changed:
+            changed = False
+            for row in connection.execute('SELECT id, supersedes_id FROM facts WHERE supersedes_id IS NOT NULL'):
+                if row['supersedes_id'] in deleted_facts and row['id'] not in deleted_facts:
+                    deleted_facts.add(row['id'])
+                    changed = True
+        for fact_id in deleted_facts:
+            connection.execute("UPDATE facts SET subject=NULL, relation=NULL, value=NULL, kind=NULL, origin=NULL, "
+                               "quote=NULL, valid_from=NULL, valid_to=NULL, supersedes_id=NULL, status='deleted' WHERE id=?", (fact_id,))
+            connection.execute('DELETE FROM fact_sources WHERE fact_id = ?', (fact_id,))
+            connection.execute('DELETE FROM facts_fts WHERE rowid = ?', (fact_id,))
+
+        for table, columns in (('todos', ('text', 'owner', 'due')),
+                               ('standing_prefs', ('rule', 'person', 'kind', 'params'))):
+            for row in connection.execute(f'SELECT * FROM {table}').fetchall():
+                if row['source_msg'] in affected or forget.matches(' '.join(str(row[c] or '') for c in columns), terms):
+                    if table == 'todos':
+                        connection.execute("UPDATE todos SET text=NULL, owner=NULL, due=NULL, status='deleted' WHERE id=?", (row['id'],))
+                    else:
+                        connection.execute("UPDATE standing_prefs SET rule=NULL, person=NULL, kind=NULL, params=NULL, status='deleted' WHERE id=?", (row['id'],))
+        for row in connection.execute('SELECT * FROM commitments').fetchall():
+            if row['source_msg'] in affected or forget.matches(' '.join(str(v or '') for v in row), terms) or any(
+                    msg_id in (row['history'] or '') for msg_id in affected):
+                connection.execute("UPDATE commitments SET title=NULL, start=NULL, end=NULL, status='deleted', "
+                                   "reason=NULL, attendees=NULL, history='[]', details='{}' WHERE key=?", (row['key'],))
+        for row in connection.execute('SELECT id, message_id, span FROM quarantine').fetchall():
+            if row['message_id'] in affected or forget.matches(row['span'] or '', terms):
+                connection.execute('DELETE FROM quarantine WHERE id=?', (row['id'],))
+        for row in connection.execute('SELECT id, message_id, target, terms FROM pending_forgets').fetchall():
+            if row['message_id'] == source_msg or row['message_id'] in affected or forget.matches(
+                    (row['target'] or '') + ' ' + (row['terms'] or ''), terms):
+                connection.execute('DELETE FROM pending_forgets WHERE id = ?', (row['id'],))
+        for row in connection.execute('SELECT id FROM raw').fetchall():
+            old_id = row['id']
+            if not forget.matches(old_id, terms):
+                continue
+            new_id = 'redacted-' + hashlib.sha256(old_id.encode()).hexdigest()
+            connection.execute('UPDATE raw SET id = ? WHERE id = ?', (new_id, old_id))
+            for table, column in (('fact_sources', 'message_id'), ('quarantine', 'message_id'),
+                                  ('pending_forgets', 'message_id'), ('tombstones', 'source_msg'),
+                                  ('todos', 'source_msg'), ('standing_prefs', 'source_msg'),
+                                  ('commitments', 'source_msg')):
+                connection.execute(f'UPDATE {table} SET {column} = ? WHERE {column} = ?', (new_id, old_id))
+        for row in connection.execute('SELECT key FROM commitments').fetchall():
+            if forget.matches(row['key'], terms):
+                new_key = 'redacted-' + hashlib.sha256(row['key'].encode()).hexdigest()
+                connection.execute('UPDATE commitments SET key = ? WHERE key = ?', (new_key, row['key']))
+        return len(terms)

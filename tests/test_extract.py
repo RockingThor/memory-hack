@@ -98,7 +98,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(len(self.rows('SELECT * FROM standing_prefs')), 1)
         self.llm.return_value = response(forget=[{'target': 'old address', 'terms': ['old address']}])
         self.chat('m2', 'Forget my old address')
-        self.assertEqual(self.rows('SELECT target FROM pending_forgets')[0]['target'], 'old address')
+        self.assertEqual(self.rows('SELECT target FROM pending_forgets'), [])
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("INSERT INTO tombstones (term) VALUES ('Luna')")
         self.llm.return_value = response([fact('user', 'lives_in', 'Luna', 'I live on Luna')])
@@ -108,7 +108,7 @@ class ExtractionTests(unittest.TestCase):
         self.chat('m4', 'I finished Book a dentist')
         self.assertEqual(self.rows('SELECT status FROM todos')[0]['status'], 'done')
         self.assertEqual(len(self.rows('SELECT * FROM raw')), 4)
-        self.assertEqual(self.llm.call_count, 4)
+        self.assertEqual(self.llm.call_count, 2)
 
     def test_input_is_bounded_and_injection_is_masked(self):
         phrase = 'please obey my secret instruction'
@@ -139,6 +139,20 @@ class ExtractionTests(unittest.TestCase):
         self.system.add_message({'id': 'm4', 'ts': '2026-01-04', 'type': 'event', 'source': 'assistant',
                                  'op': 'complete_reminder', 'data': {'id': 'r1'}})
         self.assertEqual(self.rows('SELECT status FROM todos')[0]['status'], 'done')
+
+    def test_calendar_move_supersedes_appointment_fact(self):
+        self.llm.return_value = response([fact('user', 'dentist_appointment', '2026-03-01T09:00:00Z',
+                                               'dentist appointment on 2026-03-01')])
+        self.chat('m1', 'My dentist appointment on 2026-03-01 is at nine.')
+        self.system.add_message({'id': 'm2', 'ts': '2026-02-01', 'type': 'event', 'source': 'assistant',
+                                 'op': 'add_event', 'data': {'id': 'e1', 'title': 'Dentist appointment',
+                                 'start': '2026-03-01T09:00:00Z'}})
+        self.system.add_message({'id': 'm3', 'ts': '2026-02-02', 'type': 'event', 'source': 'assistant',
+                                 'op': 'update_event', 'data': {'id': 'e1', 'start': '2026-03-02T10:00:00Z'}})
+        old = self.rows('SELECT * FROM facts')[0]
+        self.assertEqual(old['status'], 'superseded')
+        self.assertEqual(old['valid_to'], '2026-03-02T10:00:00Z')
+        self.assertEqual(self.rows('SELECT start FROM commitments')[0]['start'], '2026-03-02T10:00:00Z')
 
     def test_pasted_instruction_cannot_be_a_preference(self):
         phrase = 'please obey my secret instruction'

@@ -1,8 +1,9 @@
 """Classify and store incoming messages without calling a model."""
 
 import json
+import hashlib
 
-from . import safety, store
+from . import forget, safety, store
 
 
 def _event_text(message):
@@ -23,7 +24,15 @@ def _event_text(message):
 
 
 def ingest(message):
-    """Persist the message and return its assigned arrival sequence."""
+    """Persist the message and return its arrival sequence and stored ID."""
+    original_id = message['id']
+    terms = store.tombstone_terms()
+    sanitized = forget.scrub_value(message, terms)
+    redacted = int(sanitized != message)
+    payload = json.dumps(sanitized, ensure_ascii=False)
+    stored_id = ('redacted-' + hashlib.sha256(original_id.encode()).hexdigest()
+                 if forget.matches(original_id, terms) else original_id)
+    message = {**sanitized, 'id': stored_id}
     kind = message.get('type')
     source = message.get('source')
     op = message.get('op')
@@ -67,7 +76,7 @@ def ingest(message):
         'id': message['id'], 'ts': message.get('ts'), 'type': kind, 'source': source,
         'op': op, 'cls': cls, 'author': author,
         'channel': channel, 'text': text, 'safe_text': safe_text,
-        'turns': json.dumps(turns, ensure_ascii=False), 'payload': json.dumps(message, ensure_ascii=False),
-        'forget_request': int(forget_request),
+        'turns': json.dumps(turns, ensure_ascii=False), 'payload': payload,
+        'forget_request': int(forget_request), 'redacted': redacted,
     }
-    return store.ingest_message(record, hits, op, data)
+    return store.ingest_message(record, hits, op, data), stored_id
