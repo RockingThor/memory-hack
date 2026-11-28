@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import threading
 
-from ledger import agent, answer, extract, forget, guard, ingest, store
+from ledger import agent, answer, extract, forget, guard, ingest, safety, store
 from ledger.llm import llm, reset_usage
 
 
@@ -54,7 +54,8 @@ class MemorySystem:
                 terms = []
                 for turn in json.loads(row['turns'] or '[]'):
                     if turn.get('role') == 'user':
-                        terms.extend(forget.request_terms(turn.get('safe_content', '')))
+                        for sentence in safety.forget_sentences(turn.get('safe_content', '')):
+                            terms.extend(forget.request_terms(sentence))
                 forget.apply_forget(terms, stored_id)
             else:
                 extract.process(stored_id)

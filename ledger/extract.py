@@ -156,7 +156,8 @@ def process(message_id):
     has_untrusted_block = is_chat and any(safety.has_untrusted_block(safe) for safe in allowed_texts)
     prefs = _items(result, 'prefs') if is_chat and not has_untrusted_block else []
     todos = _items(result, 'todos') if not injections and not has_untrusted_block else []
-    forget = _items(result, 'forget') if is_chat and not has_untrusted_block else []
+    # A forget cascade is only started by the strict detector at ingestion; the model never starts one.
+    forget = []
     if injections:
         if is_chat:
             for turn in turns:

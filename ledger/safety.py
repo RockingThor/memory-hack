@@ -10,12 +10,49 @@ _PATTERNS = re.compile(
 )
 _PASTE_MARKER = re.compile(r"(?im)(?:forwarded message\b|^\s*(?:from\s*:|>\s|---))")
 _LONG_QUOTE = re.compile(r'["“][^"”]{100,}["”]')
-_FORGET = re.compile(r"\b(?:forget|delete|erase|remove|stop\s+remembering|do\s+not\s+remember)\b|"
-                     r"\bdon['’]t\s+(?:keep|remember)\b", re.IGNORECASE)
+_FILLER = r"(?:(?:actually|also|and|but|btw|hey|ok|okay|so|now|just|then|well|oh)[,\s]+)*"
+_PLEASE = r"(?:(?:please|pls|kindly)[,\s]+)"
+_MODAL = (r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|i\s+(?:want|need|would\s+like|'d\s+like|'d\s+prefer)\s+you\s+to\s+(?:please\s+)?|"
+          r"you\s+(?:should|must|need\s+to|have\s+to)\s+(?:please\s+)?)")
+_OBJECT = (r"(?:that|this|it|everything|anything|what|all|my\s+\w+|(?:the\s+)?(?:last\s+|previous\s+)?"
+           r"(?:message|conversation|chat|info|information|details?|note)s?)\b(?!\s+from\s+(?:the|my|our)\s+(?:list|calendar|cart|folder|inbox|basket))")
+_DELETE = r"(?:delete|erase|remove|wipe|purge)"
+_STOP = r"(?:stop\s+remembering|(?:do\s+not|don't|never)\s+(?:remember|keep|store|save|retain))"
+_FORGET_PATTERNS = [re.compile(pattern) for pattern in (
+    # Bare imperative that points at what the assistant was told.
+    rf"^{_FILLER}(?:{_PLEASE})?{_FILLER}forget\s+(?:what|everything|anything|all\s+(?:that|about|of)|my\s+(?:old|previous|earlier|former|last|past)\b)",
+    # "please forget ..." and "please delete that".
+    rf"^{_FILLER}{_PLEASE}{_FILLER}(?:forget\b(?!\s+to\b)|{_DELETE}\s+{_OBJECT})",
+    # "can you forget ...", "i want you to delete that".
+    rf"(?:^|[,;]\s*|\b){_MODAL}(?:forget\b(?!\s+to\b)|{_DELETE}\s+{_OBJECT}|{_STOP})",
+    # "don't remember my salary", "please don't keep that anywhere".
+    rf"^{_FILLER}(?:{_PLEASE})?{_FILLER}{_STOP}\b",
+    # Bare "delete that" at the start of a sentence.
+    rf"^{_FILLER}{_DELETE}\s+(?:that|this|everything|what\s+i)\b(?!\s+from\s+(?:the|my|our)\s+(?:list|calendar|cart|folder|inbox|basket))",
+)]
+
+
+# "Forget Orbitly." - a short bare imperative whose object is a capitalised name or number.
+_BARE_NAME = re.compile(r"^(?:(?:actually|also|and|but|btw|hey|ok|okay|so|now|just|then|well|oh)[,\s]+)*(?:(?:please|pls|kindly)[,\s]+)?"
+                        r"(?:actually[,\s]+)?[Ff]orget\s+(?:about\s+)?(?!(?:I|It|The|That|This|What|Everything|Anything|My|Our|We|You|He|She|They)\b)"
+                        r"[A-Z0-9][\w'-]*(?:\s+[A-Z0-9][\w'-]*){0,2}[.!]?$")
+
+
+def forget_sentences(text):
+    """Sentences of direct user text that clearly ask the assistant to forget something."""
+    if not isinstance(text, str):
+        return []
+    result = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", direct_user_text(text)):
+        normalized = re.sub(r"[\u2019\u2018]", "'", sentence).strip().casefold()
+        if normalized and (any(pattern.search(normalized) for pattern in _FORGET_PATTERNS) or
+                           _BARE_NAME.search(re.sub(r"[\u2019\u2018]", "'", sentence).strip())):
+            result.append(sentence.strip())
+    return result
 
 
 def is_forget_request(text):
-    return bool(_FORGET.search(text))
+    return bool(forget_sentences(text))
 
 
 def has_untrusted_block(text):
