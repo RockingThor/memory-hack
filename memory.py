@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import threading
 
-from ledger import ingest, store
+from ledger import extract, ingest, store
 from ledger.llm import llm, reset_usage
 
 
@@ -47,6 +47,7 @@ class MemorySystem:
         with self._lock:
             self.seq = ingest.ingest(message)
             self.now = message.get('ts')
+            extract.process(message['id'])
 
     def answer(self, question: str) -> dict:
         """Answer from what you remember. "Now" is the timestamp of the latest message.

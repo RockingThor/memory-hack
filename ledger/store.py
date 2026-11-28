@@ -5,7 +5,9 @@ import os
 import sqlite3
 import threading
 
-from . import commitments
+from . import commitments, facts, safety
+import json
+import re
 
 _lock = threading.RLock()
 _path = os.environ.get("LEDGER_DB", "/tmp/ledger.db")
@@ -14,7 +16,8 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw (
     id TEXT PRIMARY KEY, ts TEXT, type TEXT, source TEXT, op TEXT, cls TEXT,
     author TEXT, channel TEXT, text TEXT, redacted INTEGER DEFAULT 0, seq INTEGER,
-    safe_text TEXT, turns TEXT, payload TEXT, forget_request INTEGER DEFAULT 0
+    safe_text TEXT, turns TEXT, payload TEXT, forget_request INTEGER DEFAULT 0,
+    extraction_calls INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS facts (
     id INTEGER PRIMARY KEY, subject TEXT, relation TEXT, value TEXT, kind TEXT,
@@ -34,6 +37,7 @@ CREATE TABLE IF NOT EXISTS standing_prefs (
 );
 CREATE TABLE IF NOT EXISTS tombstones (id INTEGER PRIMARY KEY, term TEXT, kind TEXT, source_msg TEXT);
 CREATE TABLE IF NOT EXISTS quarantine (id INTEGER PRIMARY KEY, message_id TEXT, span TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS pending_forgets (id INTEGER PRIMARY KEY, message_id TEXT, target TEXT, terms TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(text, id UNINDEXED);
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(subject, relation, value, quote, fact_id UNINDEXED);
 CREATE TRIGGER IF NOT EXISTS raw_insert_fts AFTER INSERT ON raw BEGIN
@@ -69,6 +73,7 @@ DROP TABLE IF EXISTS todos;
 DROP TABLE IF EXISTS standing_prefs;
 DROP TABLE IF EXISTS tombstones;
 DROP TABLE IF EXISTS quarantine;
+DROP TABLE IF EXISTS pending_forgets;
 DROP TABLE IF EXISTS raw_fts;
 DROP TABLE IF EXISTS facts_fts;
 """
@@ -96,7 +101,8 @@ def init(path=None):
             connection.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
             columns = {row['name'] for row in connection.execute('PRAGMA table_info(raw)')}
             for name, definition in (('safe_text', 'TEXT'), ('turns', 'TEXT'),
-                                     ('payload', 'TEXT'), ('forget_request', 'INTEGER DEFAULT 0')):
+                                     ('payload', 'TEXT'), ('forget_request', 'INTEGER DEFAULT 0'),
+                                     ('extraction_calls', 'INTEGER DEFAULT 0')):
                 if name not in columns:
                     connection.execute(f'ALTER TABLE raw ADD COLUMN {name} {definition}')
             columns = {row['name'] for row in connection.execute('PRAGMA table_info(commitments)')}
@@ -171,3 +177,128 @@ def ingest_message(record, hits, op, data):
                 'attendees=excluded.attendees, source_msg=excluded.source_msg, '
                 'updated_seq=excluded.updated_seq, history=excluded.history, details=excluded.details', values)
         return seq
+
+
+def extraction_input(message_id):
+    """Expose only ingestion metadata and text approved for extraction."""
+    with _connection() as connection:
+        row = connection.execute(
+            'SELECT id, ts, type, cls, op, seq, safe_text, turns, forget_request '
+            'FROM raw WHERE id = ?', (message_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def known_entities(limit=20):
+    with _connection() as connection:
+        rows = connection.execute(
+            "SELECT subject FROM facts WHERE status = 'active' AND subject IS NOT NULL "
+            "GROUP BY lower(subject) ORDER BY MAX(created_seq) DESC LIMIT ?", (limit,)).fetchall()
+        return [row['subject'][:100] for row in rows]
+
+
+def record_extraction_call(message_id):
+    with _connection() as connection:
+        connection.execute('UPDATE raw SET extraction_calls = extraction_calls + 1 WHERE id = ?', (message_id,))
+
+
+def complete_matching_todos(row):
+    """Complete a to-do only when a completion identifies the same item."""
+    if row['type'] == 'chat':
+        text = '\n'.join(safety.direct_user_text(turn.get('safe_content', '')) for turn in json.loads(row['turns'] or '[]')
+                         if turn.get('role') == 'user' and turn.get('cls') == 'user_said')
+    else:
+        text = row['safe_text'] or '' if row['cls'] == 'user_action' and row['op'] not in ('add_email', 'add_doc', 'update_doc', 'add_doc_comment') else ''
+    is_completion = bool(re.search(r'\b(?:done|completed|finished|resolved)\b', text, re.IGNORECASE))
+    with _connection() as connection:
+        commitment = connection.execute(
+            "SELECT title, status FROM commitments WHERE source_msg = ? AND kind IN ('task', 'reminder')",
+            (row['id'],)).fetchone()
+        title = ''
+        if commitment and str(commitment['status']).casefold() in ('done', 'completed', 'closed', 'resolved'):
+            title = facts.normalize_text(commitment['title'] or '')
+        if not is_completion and not title:
+            return
+        for todo in connection.execute("SELECT id, text FROM todos WHERE status IS NULL OR lower(status) NOT IN ('done', 'completed')"):
+            todo_text = facts.normalize_text(todo['text'] or '')
+            if todo_text and ((is_completion and todo_text in facts.normalize_text(text)) or
+                              (title and (title == todo_text or title in todo_text or todo_text in title))):
+                connection.execute("UPDATE todos SET status = 'done' WHERE id = ?", (todo['id'],))
+
+
+def save_extraction(row, extracted_facts, todos, prefs, forget, injections, safe_text):
+    """Apply a validated extraction as one transaction, including source links."""
+    with _connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        tombstones = [r['term'] for r in connection.execute('SELECT term FROM tombstones') if r['term']]
+        for item in extracted_facts:
+            if facts.matches_tombstone(item.values(), tombstones):
+                continue
+            subject = item['subject'].strip()
+            relation = facts.normalize_relation(item['relation'])
+            value = item['value'].strip()
+            existing = connection.execute(
+                "SELECT * FROM facts WHERE lower(subject) = lower(?) AND status = 'active' ORDER BY id DESC",
+                (subject,)).fetchall()
+            same_relation = [old for old in existing if facts.normalize_relation(old['relation'] or '') == relation]
+            duplicate = next((old for old in same_relation if facts.normalize_text(old['value']) == facts.normalize_text(value)), None)
+            if duplicate:
+                connection.execute('INSERT INTO fact_sources (fact_id, message_id) '
+                                   'SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM fact_sources WHERE fact_id = ? AND message_id = ?)',
+                                   (duplicate['id'], row['id'], duplicate['id'], row['id']))
+                continue
+            valid_from = item.get('valid_from') if isinstance(item.get('valid_from'), str) and item['valid_from'].strip() else row['ts']
+            supersedes = None
+            if same_relation and not facts.is_multi_valued(relation):
+                supersedes = same_relation[0]['id']
+                for old in same_relation:
+                    connection.execute("UPDATE facts SET valid_to = ?, status = 'superseded' WHERE id = ?",
+                                       (valid_from, old['id']))
+            salience = 1 if item.get('salience') in (1, True, '1') else 0
+            valid_to = item.get('valid_to') if isinstance(item.get('valid_to'), str) else None
+            cursor = connection.execute(
+                'INSERT INTO facts (subject, relation, value, kind, origin, salience, quote, valid_from, valid_to, supersedes_id, created_seq) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (subject, relation, value, item['kind'], item['origin'], salience, item['quote'], valid_from,
+                 valid_to, supersedes, row['seq']))
+            connection.execute('INSERT INTO fact_sources (fact_id, message_id) VALUES (?, ?)', (cursor.lastrowid, row['id']))
+        for item in todos:
+            text = item.get('text')
+            if not isinstance(text, str) or not text.strip() or facts.matches_tombstone(item.values(), tombstones):
+                continue
+            owner = item.get('owner') if isinstance(item.get('owner'), str) else None
+            due = item.get('due') if isinstance(item.get('due'), str) else None
+            connection.execute("INSERT INTO todos (text, owner, due, status, source_msg) VALUES (?, ?, ?, 'open', ?)",
+                               (text.strip(), owner, due, row['id']))
+        for item in prefs:
+            rule = item.get('rule')
+            if not isinstance(rule, str) or not rule.strip() or facts.matches_tombstone(item.values(), tombstones):
+                continue
+            person = item.get('person') if isinstance(item.get('person'), str) else None
+            kind = item.get('kind') if isinstance(item.get('kind'), str) else None
+            params = json.dumps(item.get('params'), ensure_ascii=False)
+            connection.execute('INSERT INTO standing_prefs (rule, person, kind, params, source_msg) VALUES (?, ?, ?, ?, ?)',
+                               (rule.strip(), person, kind, params, row['id']))
+        if row['forget_request']:
+            saved = False
+            for item in forget:
+                target = item.get('target')
+                if not isinstance(target, str):
+                    target = None
+                terms = item.get('terms')
+                terms = [term for term in terms if isinstance(term, str) and term.strip() and
+                         facts.normalize_text(term) in facts.normalize_text(safe_text)] if isinstance(terms, list) else []
+                if isinstance(target, str) and facts.normalize_text(target) not in facts.normalize_text(safe_text):
+                    target = None
+                if target or terms:
+                    connection.execute('INSERT INTO pending_forgets (message_id, target, terms) VALUES (?, ?, ?)',
+                                       (row['id'], target, json.dumps(terms, ensure_ascii=False)))
+                    saved = True
+            if not saved:
+                connection.execute('INSERT INTO pending_forgets (message_id, target, terms) VALUES (?, NULL, ?)',
+                                   (row['id'], '[]'))
+        for span in injections:
+            connection.execute('INSERT INTO quarantine (message_id, span, reason) VALUES (?, ?, ?)',
+                               (row['id'], span, 'instruction identified in untrusted content'))
+        if injections:
+            connection.execute('UPDATE raw SET safe_text = ?, turns = ? WHERE id = ?',
+                               (row['safe_text'], row['turns'], row['id']))

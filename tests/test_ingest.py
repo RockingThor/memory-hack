@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -11,6 +12,8 @@ from ledger import store
 
 class IngestionTests(unittest.TestCase):
     def setUp(self):
+        self.model = patch('ledger.extract.llm', return_value='{"facts": [], "todos": [], "prefs": [], "forget": [], "injection": []}')
+        self.model.start()
         self.directory = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.directory.name, 'ledger.db')
         self.environment = patch.dict(os.environ, {'LEDGER_DB': self.path})
@@ -18,11 +21,12 @@ class IngestionTests(unittest.TestCase):
         self.system = MemorySystem()
 
     def tearDown(self):
+        self.model.stop()
         self.environment.stop()
         self.directory.cleanup()
 
     def rows(self, query, args=()):
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.row_factory = sqlite3.Row
             return [dict(row) for row in connection.execute(query, args)]
 
@@ -102,7 +106,7 @@ class IngestionTests(unittest.TestCase):
 
     def test_original_schema_is_migrated(self):
         old_path = os.path.join(self.directory.name, 'old.db')
-        with sqlite3.connect(old_path) as connection:
+        with closing(sqlite3.connect(old_path)) as connection, connection:
             connection.execute('CREATE TABLE raw (id TEXT PRIMARY KEY, ts TEXT, type TEXT, source TEXT, '
                                'op TEXT, cls TEXT, author TEXT, channel TEXT, text TEXT, '
                                'redacted INTEGER DEFAULT 0, seq INTEGER)')
