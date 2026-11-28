@@ -32,7 +32,7 @@ Extraction uses at most one model call per eligible message. Answers use up to t
 
 ## 8. Tools I coded with
 
-Codex with MODEL_A for Prompts 1 to mid 7 and Prompt 10. Cursor with MODEL_B for mid 7 to Prompt 8. The project sessions belong in `prompt_history/`.
+Codex with GPT 6.1 Terra for Prompts 1 to mid 7 and Prompt 10. Cursor with Claude Sonnet 5.5 for mid 7 to Prompt 8. The project sessions belong in `prompt_history/`.
 
 ## 9. With another day
 
