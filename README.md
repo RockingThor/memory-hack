@@ -348,4 +348,4 @@ The `p8a`, `p8b` and `p8c` offline-judge runs scored 90.92, 90.92 and 89.18 over
 
 - Python standard library and SQLite with FTS5. `requirements.txt` has no third-party dependencies.
 - The event's OpenAI-compatible Chat Completions gateway, using `deepseek/deepseek-v4.1-flash`, with OpenRouter as the local proxy's upstream, and the mock world's plain HTTP tools API.
-- Coding assistants used were Codex with MODEL_NAMES_HERE and Cursor with MODEL_NAMES_HERE.
+- Coding assistants used were Codex with MODEL_A for Prompts 1 to mid 7 and Prompt 10, and Cursor with MODEL_B for mid 7 to Prompt 8.

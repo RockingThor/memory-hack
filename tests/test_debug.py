@@ -47,3 +47,16 @@ class DebugTests(unittest.TestCase):
         self.assertIn(b'/debug/state', handler.wfile.getvalue())
         handler.path = '/other'
         self.assertFalse(debug.handle_get(handler, self.system))
+
+    def test_state_masks_environment_secrets_and_key_patterns(self):
+        secret = 'synthetic_private_value_843917'
+        key = 'sk-test_synthetic_1234567890'
+        with patch.dict(os.environ, {'EXAMPLE_API_KEY': secret}):
+            with closing(sqlite3.connect(self.path)) as connection, connection:
+                connection.execute("INSERT INTO facts (subject, relation, value, status, created_seq) VALUES (?, ?, ?, 'active', 1)",
+                                   ('user', 'note', f'{secret} {key}'))
+            state = debug.state(self.system)
+        rendered = json.dumps(state)
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn(key, rendered)
+        self.assertIn('[redacted]', rendered)
